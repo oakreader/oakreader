@@ -44,6 +44,20 @@ class PDFViewCoordinator: NSObject, PDFViewDelegate {
     // shortcuts don't fire on the wrong document.
     private var selectionInstrumentObservers: [Any] = []
 
+    // Link preview — resting the pointer on an internal link (a citation,
+    // "Figure 3") peeks at its target without jumping there.
+    private var linkHoverTracker: LinkHoverTracker?
+    private var linkTrackingArea: NSTrackingArea?
+    private weak var hoveredLink: PDFAnnotation?
+    private var pendingLinkPreview: DispatchWorkItem?
+    private var linkPreviewPanel: LinkPreviewPanel?
+    /// Closing the preview once the pointer has left both link and panel,
+    /// after a moment to cross from one to the other.
+    private var pendingLinkPreviewHide: DispatchWorkItem?
+    /// When a preview last went away, so moving straight on to the next link
+    /// ("[3, 5]") shows its preview without the full hover delay.
+    private var lastLinkPreviewHidden: Date = .distantPast
+
     init(viewModel: DocumentViewModel) {
         self.viewModel = viewModel
         super.init()
@@ -122,6 +136,8 @@ class PDFViewCoordinator: NSObject, PDFViewDelegate {
                 object: clipView,
                 queue: .main
             ) { [weak self, weak pdfView] _ in
+                // Content moved under the pointer: the hovered link is stale.
+                self?.hideLinkPreview(forgetHoveredLink: true)
                 guard let self, let pdfView,
                       let position = Self.readingPosition(in: pdfView) else { return }
                 self.viewModel.recordReadingPosition(position)
@@ -134,6 +150,7 @@ class PDFViewCoordinator: NSObject, PDFViewDelegate {
         setupScrollMonitor(for: pdfView)
         setupSelectionInstrumentObservers()
         setupGoToPageObserver()
+        setupLinkHoverTracking(for: pdfView)
     }
 
     /// Go ▸ Go to Page… fires a DocumentAction, which the view model turns into
@@ -261,11 +278,13 @@ class PDFViewCoordinator: NSObject, PDFViewDelegate {
             if rightClickMonitor == nil { setupRightClickMonitor(for: pdfView) }
             if keyMonitor == nil { setupKeyMonitor() }
             if scrollMonitor == nil { setupScrollMonitor(for: pdfView) }
+            if linkTrackingArea == nil { setupLinkHoverTracking(for: pdfView) }
         } else {
             removeMouseMonitor()
             removeRightClickMonitor()
             removeKeyMonitor()
             removeScrollMonitor()
+            removeLinkHoverTracking()
             dismissSelectionPopup()
             dismissAnnotationEditPopup()
         }
@@ -280,8 +299,17 @@ class PDFViewCoordinator: NSObject, PDFViewDelegate {
             guard let self,
                   let pdfView = self.pdfView else { return event }
 
+            // A click on the link preview opens what it shows; nothing else
+            // sees it (its coordinates are the panel's, not the document's).
+            if let panel = self.linkPreviewPanel, event.window === panel {
+                if event.type == .leftMouseDown { self.openLinkPreviewLocation() }
+                return nil
+            }
+
             // Dismiss popups on any mouse down outside of them.
             if event.type == .leftMouseDown {
+                // A click follows the link (or starts a selection); the peek is done.
+                self.hideLinkPreview(forgetHoveredLink: false)
                 let eventWindow = event.window
                 let onSelectionPopup = (self.selectionPopup?.ownsWindow(eventWindow ?? NSWindow())) ?? false
                 let onAnnotationPopup = (self.annotationEditPopup?.ownsWindow(eventWindow ?? NSWindow())) ?? false
@@ -350,6 +378,156 @@ class PDFViewCoordinator: NSObject, PDFViewDelegate {
                 return event
             }
         }
+    }
+
+    // MARK: - Link Preview
+
+    private static let linkPreviewDelay: TimeInterval = 0.35
+    private static let linkPreviewChainDelay: TimeInterval = 0.08
+
+    private func setupLinkHoverTracking(for pdfView: PDFView) {
+        removeLinkHoverTracking()
+        let tracker = LinkHoverTracker()
+        tracker.onMove = { [weak self] event in self?.linkHoverMoved(event) }
+        tracker.onExit = { [weak self] in self?.linkHoverExited() }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: tracker,
+            userInfo: nil
+        )
+        pdfView.addTrackingArea(area)
+        linkHoverTracker = tracker
+        linkTrackingArea = area
+    }
+
+    private func removeLinkHoverTracking() {
+        if let area = linkTrackingArea { pdfView?.removeTrackingArea(area) }
+        linkTrackingArea = nil
+        linkHoverTracker = nil
+        hideLinkPreview(forgetHoveredLink: true)
+    }
+
+    private func linkHoverMoved(_ event: NSEvent) {
+        linkHover(atWindowLocation: event.locationInWindow)
+    }
+
+    /// The pointer left the document view: for the preview, which it may be
+    /// crossing to, or for somewhere else.
+    private func linkHoverExited() {
+        if linkPreviewPanel != nil {
+            scheduleLinkPreviewHide()
+        } else {
+            hideLinkPreview(forgetHoveredLink: true)
+        }
+    }
+
+    private func linkHover(atWindowLocation windowLocation: NSPoint) {
+        guard let pdfView, !pdfView.isHidden else { return }
+
+        // Only while reading: in snapshot mode or with a markup tool the pointer
+        // is doing something else.
+        let mode = viewModel.state.editorMode
+        let reading = mode == .viewer || (mode == .annotate && viewModel.annotation.currentTool == .none)
+        let location = pdfView.convert(windowLocation, from: nil)
+        var link: PDFAnnotation?
+        if reading, NSEvent.pressedMouseButtons == 0,
+           let page = pdfView.page(for: location, nearest: false) {
+            link = PDFLinkPreview.internalLink(at: pdfView.convert(location, to: page), on: page)
+        }
+
+        // While a preview is up, leaving its link may be the way to the
+        // panel, even across other links: close it only once the pointer has
+        // settled somewhere that is neither.
+        if linkPreviewPanel != nil {
+            if link === hoveredLink {
+                cancelLinkPreviewHide()
+            } else {
+                scheduleLinkPreviewHide()
+            }
+            return
+        }
+
+        guard link !== hoveredLink else { return }
+        hideLinkPreview(forgetHoveredLink: true)
+        hoveredLink = link
+        guard let link else { return }
+
+        let chained = Date().timeIntervalSince(lastLinkPreviewHidden) < 0.4
+        let work = DispatchWorkItem { [weak self, weak link] in
+            guard let self, let link, self.hoveredLink === link else { return }
+            self.pendingLinkPreview = nil
+            self.showLinkPreview(for: link)
+        }
+        pendingLinkPreview = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + (chained ? Self.linkPreviewChainDelay : Self.linkPreviewDelay),
+            execute: work
+        )
+    }
+
+    private func showLinkPreview(for link: PDFAnnotation) {
+        guard let pdfView, let window = pdfView.window, let page = link.page,
+              let document = pdfView.document,
+              NSEvent.pressedMouseButtons == 0,
+              selectionPopup == nil, annotationEditPopup == nil,
+              let preview = PDFLinkPreview.make(for: link, in: document) else { return }
+
+        let viewRect = pdfView.convert(link.bounds, from: page)
+        let screenRect = window.convertToScreen(pdfView.convert(viewRect, to: nil))
+        let panel = LinkPreviewPanel(
+            preview: preview,
+            document: document,
+            scale: pdfView.scaleFactor,
+            anchorScreenRect: screenRect
+        )
+        panel.onPointerEnter = { [weak self] in self?.cancelLinkPreviewHide() }
+        panel.onPointerExit = { [weak self] in self?.scheduleLinkPreviewHide() }
+        linkPreviewPanel = panel
+    }
+
+    private static let linkPreviewHideDelay: TimeInterval = 0.3
+
+    private func scheduleLinkPreviewHide() {
+        guard linkPreviewPanel != nil, pendingLinkPreviewHide == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingLinkPreviewHide = nil
+            guard let panel = self.linkPreviewPanel, !panel.containsPointer else { return }
+            self.hideLinkPreview(forgetHoveredLink: true)
+            // The pointer may have come to rest on another link meanwhile.
+            if let window = self.pdfView?.window, window.isKeyWindow {
+                self.linkHover(atWindowLocation: window.mouseLocationOutsideOfEventStream)
+            }
+        }
+        pendingLinkPreviewHide = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.linkPreviewHideDelay, execute: work)
+    }
+
+    private func cancelLinkPreviewHide() {
+        pendingLinkPreviewHide?.cancel()
+        pendingLinkPreviewHide = nil
+    }
+
+    /// Jumps the document to the spot the preview shows at its top, as if the
+    /// reader had followed the link and scrolled to the same place.
+    private func openLinkPreviewLocation() {
+        guard let pdfView, let destination = linkPreviewPanel?.visibleDestination else { return }
+        hideLinkPreview(forgetHoveredLink: false)
+        pdfView.go(to: destination)
+    }
+
+    /// Hides the preview. `forgetHoveredLink` is false after a click, so the
+    /// same link does not pop its preview again until the pointer leaves it.
+    private func hideLinkPreview(forgetHoveredLink: Bool) {
+        pendingLinkPreview?.cancel()
+        pendingLinkPreview = nil
+        cancelLinkPreviewHide()
+        if forgetHoveredLink { hoveredLink = nil }
+        guard let panel = linkPreviewPanel else { return }
+        panel.dismiss()
+        linkPreviewPanel = nil
+        lastLinkPreviewHidden = Date()
     }
 
     // MARK: - Text Selection Popup
@@ -767,6 +945,7 @@ class PDFViewCoordinator: NSObject, PDFViewDelegate {
         scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             guard let self,
                   let pdfView = self.pdfView,
+                  event.window === pdfView.window,
                   event.modifierFlags.contains(.command) || event.modifierFlags.contains(.shift)
             else { return event }
 
@@ -893,6 +1072,7 @@ class PDFViewCoordinator: NSObject, PDFViewDelegate {
         removeRightClickMonitor()
         removeKeyMonitor()
         removeScrollMonitor()
+        removeLinkHoverTracking()
         dismissSelectionPopup()
     }
 
